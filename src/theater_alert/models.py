@@ -7,7 +7,7 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
@@ -131,13 +131,37 @@ class Event:
         return f'{self.date_label} · {self.time} Uhr'
 
     def is_past(self, checked_at: datetime) -> bool:
+        '''Check if event has started (passed the start time).'''
         if self.date != checked_at.date():
             return self.date < checked_at.date()
         match = re.match(r'(\d{1,2}):(\d{2})', self.time.strip())
         if not match:
             return False
         hour, minute = (int(part) for part in match.groups())
-        return (hour, minute) < (checked_at.hour, checked_at.minute)
+        return (hour, minute) <= (checked_at.hour, checked_at.minute)
+
+    def is_future(self, checked_at: datetime) -> bool:
+        return not self.is_past(checked_at)
+    
+    def is_within_hours(self, checked_at: datetime, hours: int) -> bool:
+        '''Check if event is within the specified number of hours from now.'''
+        time_diff = checked_at + timedelta(hours=hours)
+        # Compare the event datetime with the time_diff datetime
+        event_dt = datetime.combine(self.date, datetime.strptime(self.time, '%H:%M').time())
+        event_dt = event_dt.replace(tzinfo=checked_at.tzinfo)
+        return event_dt <= time_diff
+    
+    def mark_past_time(self) -> datetime:
+        '''Calculate when this event should be marked as past (immediately after start).'''
+        event_dt = datetime.combine(self.date, datetime.strptime(self.time, '%H:%M').time())
+        # Mark as past immediately after start (1 minute buffer)
+        return event_dt + timedelta(minutes=1)
+    
+    def advance_check_time(self, hours: int = 3 * 24) -> datetime:
+        '''Calculate when this event should be checked (when it will be exactly 'hours' in advance).'''
+        event_dt = datetime.combine(self.date, datetime.strptime(self.time, '%H:%M').time())
+        # The check time is when the event is 'hours' away
+        return event_dt - timedelta(hours=hours)
 
     def notification_status(
         self, seatmap: Seatmap, checked_at: datetime

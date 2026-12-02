@@ -1,8 +1,8 @@
 '''Theater Alert - Monitor seat availability at Theater Kiel.'''
 
+import tomllib
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-import tomllib
 
 
 def _read_version() -> str:

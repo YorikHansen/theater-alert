@@ -28,6 +28,12 @@ async def check_forever(engine: AlertEngine, discord: DiscordNotifier) -> None:
     while True:
         try:
             report = await engine.check()
+            
+            # Mark events as past as soon as they end
+            marked = await engine.mark_past_events()
+            if marked > 0:
+                LOGGER.info('Marked %s events as past', marked)
+            
             LOGGER.info(
                 'Checked %s events: %s new, %s changed, %s messages sent, %s updated',
                 report.events,
@@ -42,6 +48,35 @@ async def check_forever(engine: AlertEngine, discord: DiscordNotifier) -> None:
         await asyncio.sleep(CHECK_INTERVAL_HOURS * 60 * 60)
 
 
+async def advance_check_forever(engine: AlertEngine, discord: DiscordNotifier) -> None:
+    '''Check for events that need advance checking, with dynamic scheduling.
+    
+    Only processes one event at a time (to avoid rate limiting) and schedules
+    the next check based on when the next event will need checking.
+    '''
+    while True:
+        try:
+            sent = await engine.check_advance_events()
+            if sent > 0:
+                LOGGER.info('Advance check: %s messages sent for events 3 days away', sent)
+            
+            # Mark events as past as soon as they end
+            marked = await engine.mark_past_events()
+            if marked > 0:
+                LOGGER.info('Marked %s events as past', marked)
+            
+            # Calculate when to check next based on events that need checking
+            checked_at = now()
+            delay_minutes = engine.database.next_advance_check_delay(checked_at)
+            delay_seconds = max(60, delay_minutes * 60)  # Minimum 60 seconds
+            LOGGER.debug('Advance check: next check in %s seconds (%s minutes)', delay_seconds, delay_minutes)
+        except Exception as error:
+            LOGGER.exception('Advance check failed')
+            await discord.report_error(f'Advance check failed: {error}')
+            delay_seconds = 60  # Use default on error
+        await asyncio.sleep(delay_seconds)
+
+
 async def watch_event_starts(engine: AlertEngine, discord: DiscordNotifier) -> None:
     '''Redraw events briefly after their advertised start time.'''
     while True:
@@ -53,6 +88,28 @@ async def watch_event_starts(engine: AlertEngine, discord: DiscordNotifier) -> N
         except Exception as error:
             LOGGER.exception('Start-time watcher failed')
             await discord.report_error(f'Start-time watcher failed: {error}')
+
+
+async def watch_event_pasts(engine: AlertEngine, discord: DiscordNotifier) -> None:
+    '''Mark events as past as soon as they start (within 1 minute).
+    
+    Uses dynamic scheduling to check only when events are actually due.
+    '''
+    while True:
+        try:
+            marked = await engine.mark_past_events()
+            if marked > 0:
+                LOGGER.info('Marked %s events as past', marked)
+            
+            # Calculate when to check next based on events that need marking
+            checked_at = now()
+            delay_seconds = engine.database.next_mark_past_delay(checked_at)
+            LOGGER.debug('Past watcher: next check in %s seconds', delay_seconds)
+        except Exception as error:
+            LOGGER.exception('End-time watcher failed')
+            await discord.report_error(f'End-time watcher failed: {error}')
+            delay_seconds = START_WATCH_INTERVAL_SECONDS  # Use default on error
+        await asyncio.sleep(delay_seconds)
 
 
 async def serve(headless: bool = True) -> None:
@@ -73,13 +130,15 @@ async def serve(headless: bool = True) -> None:
         )
 
         scheduler = asyncio.create_task(check_forever(engine, discord))
+        advance_scheduler = asyncio.create_task(advance_check_forever(engine, discord))
         watcher = asyncio.create_task(watch_event_starts(engine, discord))
+        past_watcher = asyncio.create_task(watch_event_pasts(engine, discord))
         try:
-            await asyncio.gather(scheduler, watcher)
+            await asyncio.gather(scheduler, advance_scheduler, watcher, past_watcher)
         finally:
-            for task in (scheduler, watcher):
+            for task in (scheduler, advance_scheduler, watcher, past_watcher):
                 task.cancel()
-            await asyncio.gather(scheduler, watcher, return_exceptions=True)
+            await asyncio.gather(scheduler, advance_scheduler, watcher, past_watcher, return_exceptions=True)
             await runner.cleanup()
 
 

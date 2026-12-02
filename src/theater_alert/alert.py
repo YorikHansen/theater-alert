@@ -50,10 +50,22 @@ class AlertEngine:
     async def check(self, force: bool = False) -> CheckReport:
         '''Run one check at a time, even if the scheduler and a command overlap.'''
         async with self._lock:
-            return await self._check_impl(force=force)
+            # Mark events as past as soon as they start (before other checks)
+            marked = await self.mark_past_events()
+            if marked > 0:
+                LOGGER.info('Marked %s events as past', marked)
+            
+            report = await self._check_impl(force=force)
+            
+            return report
 
     async def _check_impl(self, force: bool = False) -> CheckReport:
-        '''Run one full check of all events inside the notification window.'''
+        '''Run one full check of all events inside the notification window.
+        
+        Only sends notifications for events that are within 3 days.
+        Events further out are still tracked for availability changes, but notifications
+        are suppressed until they enter the 3-day window.
+        '''
         report = CheckReport()
         checked_at = now()
         all_events = await self.browser.list_all_events(today=checked_at.date())
@@ -85,14 +97,16 @@ class AlertEngine:
                     report.messages_updated += await self._update_messages(
                         event, seatmap, existing, checked_at
                     )
-                if seatmap.available:
-                    recipients = subscribed_users(self.database.all_rules(), event.production_id)
-                    notified = {message.user_id for message in existing}
-                    missing = [user_id for user_id in recipients if user_id not in notified]
-                    if missing:
-                        report.messages_sent += await self._notify_subscribers(
-                            event, seatmap, missing, checked_at
-                        )
+                if seatmap.available and event.is_within_hours(checked_at, 3 * 24):
+                    # Only notify if event is within the 3-day window (cheaper tickets)
+                    # Events further out are tracked but notifications are suppressed
+                        recipients = subscribed_users(self.database.all_rules(), event.production_id)
+                        notified = {message.user_id for message in existing}
+                        missing = [user_id for user_id in recipients if user_id not in notified]
+                        if missing:
+                            report.messages_sent += await self._notify_subscribers(
+                                event, seatmap, missing, checked_at
+                            )
 
                 if self.fetch_delay:
                     await asyncio.sleep(self.fetch_delay)
@@ -118,6 +132,90 @@ class AlertEngine:
         for event in events:
             self.database.mark_start_redrawn(event.id)
         return redrawn
+    
+    async def mark_past_events(self) -> int:
+        '''Mark events as past as soon as they start (within 1 minute).
+        
+        This updates messages to show "Past" status immediately after the event begins.
+        '''
+        checked_at = now()
+        events = self.database.events_to_mark_past(checked_at)
+        marked = 0
+        
+        for event in events:
+            try:
+                # Get the current seatmap to update messages
+                seatmap = self.database.event_seatmap(event.id)
+                
+                # Update messages to show "past" status
+                existing = self.database.get_messages(event.id)
+                if existing:
+                    for message in existing:
+                        try:
+                            await self._update_messages(
+                                event, seatmap, [message], checked_at
+                            )
+                        except DiscordError:
+                            pass
+                    self.database.mark_start_redrawn(event.id)
+                    marked += 1
+            except Exception:
+                LOGGER.exception('Could not mark event %s as past', event.id)
+        
+        if marked > 0:
+            LOGGER.info('Marked %s events as past', marked)
+        
+        return marked
+
+    async def check_advance_events(self) -> int:
+        '''Check events that are exactly 3 days in advance and send notifications.
+        
+        Only processes events that need checking based on their individual schedules,
+        sorted by their next check time to process them sequentially.
+        '''
+        checked_at = now()
+        # Get events needing advance check sorted by their next check time
+        events_with_timing = self.database.events_needing_advance_check_sorted(checked_at)
+        
+        # Only process events that are due for checking (within the next minute)
+        # This allows us to process them when they're closest to being 3 days away
+        processed = 0
+        sent = 0
+        updated = 0
+        for event, minutes_until_check in events_with_timing:
+            # Only check if the event is due (minutes_until_check <= 1 means within 1 minute)
+            if minutes_until_check <= 1:
+                try:
+                    # Always fetch the latest seatmap to check availability
+                    seatmap = await self.browser.fetch_seatmap(event)
+                    self.database.save_event(event, seatmap, checked_at)
+                    
+                    existing = self.database.get_messages(event.id)
+                    
+                    # If we have existing messages, update them with the current status
+                    if existing:
+                        updated += await self._update_messages(event, seatmap, existing, checked_at)
+                    
+                    # Send new notifications if there are available seats and no existing messages
+                    if seatmap.available and not existing:
+                        recipients = subscribed_users(self.database.all_rules(), event.production_id)
+                        sent += await self._notify_subscribers(event, seatmap, recipients, checked_at)
+                    
+                    # Mark this event as advance-checked so it won't be checked again
+                    self.database.mark_advance_checked(event.id)
+                    
+                except Exception:
+                    LOGGER.exception('Could not check event %s', event.id)
+                
+                processed += 1
+                # Only process one event per check to avoid rate limiting
+                # Return to allow the scheduler to continue and check again after delay
+                break
+        
+        if sent > 0 or updated > 0:
+            LOGGER.info('Advance check: %s messages sent, %s updated for events 3 days away', sent, updated)
+        
+        return sent + updated
 
     async def _redraw(self, messages: list[MessageRef]) -> int:
         rules = self.database.all_rules()

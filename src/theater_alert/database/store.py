@@ -87,7 +87,8 @@ class Database:
                     first_seen TEXT NOT NULL,
                     last_checked TEXT NOT NULL,
                     active INTEGER NOT NULL DEFAULT 1,
-                    start_redrawn INTEGER NOT NULL DEFAULT 0
+                    start_redrawn INTEGER NOT NULL DEFAULT 0,
+                    advance_checked INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS messages (
                     event_id TEXT NOT NULL,
@@ -118,6 +119,10 @@ class Database:
             if 'start_redrawn' not in columns:
                 cursor.execute(
                     'ALTER TABLE events ADD COLUMN start_redrawn INTEGER NOT NULL DEFAULT 0'
+                )
+            if 'advance_checked' not in columns:
+                cursor.execute(
+                    'ALTER TABLE events ADD COLUMN advance_checked INTEGER NOT NULL DEFAULT 0'
                 )
 
     def save_event(self, event: Event, seatmap: Seatmap, checked_at: datetime) -> EventState:
@@ -220,6 +225,11 @@ class Database:
                 )
             else:
                 cursor.execute('UPDATE events SET active = 0 WHERE active = 1')
+            # Clear advance_checked for inactive events so they can be rechecked if they return
+            cursor.execute('''
+                UPDATE events SET advance_checked = 0
+                WHERE advance_checked = 1 AND active = 0
+            ''')
 
     def get_event(self, event_id: str) -> Event | None:
         with self._cursor() as cursor:
@@ -266,12 +276,137 @@ class Database:
         events = [self._event_from_row(row) for row in rows]
         return [event for event in events if event.is_past(checked_at)]
 
+    def events_within_hours(self, checked_at: datetime, hours: int) -> list[Event]:
+        '''Get events that are within the specified hours from now.'''
+        with self._cursor() as cursor:
+            rows = cursor.execute(
+                '''
+                SELECT * FROM events 
+                WHERE active = 1 
+                ORDER BY event_date, event_time, event_id
+                '''
+            ).fetchall()
+        events = [self._event_from_row(row) for row in rows]
+        return [event for event in events if event.is_within_hours(checked_at, hours)]
+
     def mark_start_redrawn(self, event_id: str) -> None:
         with self._cursor() as cursor:
             cursor.execute(
                 'UPDATE events SET start_redrawn = 1 WHERE event_id = ?',
                 (event_id,),
             )
+
+    def mark_advance_checked(self, event_id: str) -> None:
+        '''Mark an event as having been checked for advance notification.'''
+        with self._cursor() as cursor:
+            cursor.execute(
+                'UPDATE events SET advance_checked = 1 WHERE event_id = ?',
+                (event_id,),
+            )
+
+    def needs_advance_check(self, checked_at: datetime, hours: int = 3 * 24) -> list[Event]:
+        '''Get events that need advance checking (not yet checked and within 4 days).'''
+        with self._cursor() as cursor:
+            rows = cursor.execute(
+                '''
+                SELECT * FROM events 
+                WHERE active = 1 
+                  AND advance_checked = 0
+                ORDER BY event_date, event_time, event_id
+                '''
+            ).fetchall()
+        events = [self._event_from_row(row) for row in rows]
+        return [event for event in events if event.is_within_hours(checked_at, 4 * 24)]
+    
+    def events_needing_advance_check_sorted(self, checked_at: datetime) -> list[tuple[Event, int]]:
+        '''Get events needing advance check sorted by their next check time (earliest first).
+        
+        Returns list of (event, minutes_until_check) tuples.
+        Only considers events within 4 days that haven't been advance-checked yet.
+        '''
+        
+        events = self.needs_advance_check(checked_at, 3 * 24)
+        results = []
+        
+        for event in events:
+            # Calculate when this event will be exactly 3 days away
+            check_time = event.advance_check_time(3 * 24)
+            minutes_until = int((check_time - checked_at).total_seconds() / 60)
+            
+            # Only include if within the next 4 days window and in the future
+            if minutes_until >= 0 and event.is_within_hours(checked_at, 4 * 24):
+                results.append((event, minutes_until))
+        
+        # Sort by minutes until check (earliest first)
+        results.sort(key=lambda x: x[1])
+        return results
+    
+    def clear_advance_checked_for_inactive(self, checked_at: datetime) -> None:
+        '''Clear advance_checked flag for events outside the notification window.'''
+        with self._cursor() as cursor:
+            # Reset advance_checked for events that are now outside the 4-day window
+            # This allows them to be checked again if they re-enter the window
+            cursor.execute('''
+                UPDATE events SET advance_checked = 0
+                WHERE advance_checked = 1
+                  AND active = 0
+            ''')
+    
+    def next_advance_check_delay(self, checked_at: datetime, max_wait_minutes: int = 60) -> int:
+        '''Calculate how long to wait until the next advance check.
+        
+        Returns the number of minutes to wait until the earliest event needs checking,
+        or max_wait_minutes if no events need checking soon.
+        '''
+        events = self.events_needing_advance_check_sorted(checked_at)
+        
+        if not events:
+            return max_wait_minutes
+        
+        # Get the minutes until the first event needs checking
+        # Add a small buffer to avoid missing the window
+        minutes_until = max(0, events[0][1])
+        
+        # Don't wait longer than max_wait_minutes
+        return min(minutes_until, max_wait_minutes)
+    
+    def events_to_mark_past(self, checked_at: datetime) -> list[Event]:
+        '''Get events that should be marked as past (as soon as they start).'''
+        events = self.cached_events()
+        results = []
+        
+        for event, _, _, _ in events:
+            # Check if event has started (is_past now includes the start minute)
+            if event.is_past(checked_at):
+                results.append(event)
+        
+        return results
+    
+    def next_mark_past_delay(self, checked_at: datetime) -> int:
+        '''Calculate how long to wait until the next event should be marked as past.
+        
+        Returns the number of seconds to wait until the earliest event starts.
+        Returns 30 seconds if no events need marking soon.
+        '''
+        events = self.cached_events()
+        min_delay = None  # Track minimum delay
+        
+        for event, _, _, _ in events:
+            if not event.is_past(checked_at):
+                # Calculate when this event will start
+                event_dt = datetime.combine(event.date, datetime.strptime(event.time, '%H:%M').time())
+                event_dt = event_dt.replace(tzinfo=checked_at.tzinfo)
+                seconds_until = int((event_dt - checked_at).total_seconds())
+                
+                # Only consider events within the next 2 minutes (we'll mark them within 1 minute)
+                if 0 < seconds_until <= 120:
+                    # Mark 30 seconds after start to ensure we catch it
+                    delay = seconds_until + 30
+                    if min_delay is None or delay < min_delay:
+                        min_delay = delay
+        
+        # Return minimum delay or default to 30 seconds
+        return min_delay if min_delay is not None else 30
 
     @staticmethod
     def _parse_timestamp(value: str) -> datetime:
