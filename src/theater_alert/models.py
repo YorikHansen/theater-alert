@@ -151,17 +151,31 @@ class Event:
         event_dt = event_dt.replace(tzinfo=checked_at.tzinfo)
         return event_dt <= time_diff
     
-    def mark_past_time(self) -> datetime:
-        '''Calculate when this event should be marked as past (immediately after start).'''
+    def mark_past_time(self, checked_at: datetime | None = None) -> datetime:
+        '''Calculate when this event should be marked as past (immediately after start).
+        
+        If checked_at is provided, the returned datetime will have the same timezone.
+        '''
         event_dt = datetime.combine(self.date, datetime.strptime(self.time, '%H:%M').time())
-        # Mark as past immediately after start (1 minute buffer)
-        return event_dt + timedelta(minutes=1)
+        # Mark as past 1 minute after start
+        result = event_dt + timedelta(minutes=1)
+        # Add timezone info if checked_at is provided
+        if checked_at is not None:
+            result = result.replace(tzinfo=checked_at.tzinfo)
+        return result
     
-    def advance_check_time(self, hours: int = 3 * 24) -> datetime:
-        '''Calculate when this event should be checked (when it will be exactly 'hours' in advance).'''
+    def advance_check_time(self, checked_at: datetime | None = None, hours: int = 3 * 24) -> datetime:
+        '''Calculate when this event should be checked (when it will be exactly 'hours' in advance).
+        
+        If checked_at is provided, the returned datetime will have the same timezone.
+        '''
         event_dt = datetime.combine(self.date, datetime.strptime(self.time, '%H:%M').time())
         # The check time is when the event is 'hours' away
-        return event_dt - timedelta(hours=hours)
+        result = event_dt - timedelta(hours=hours)
+        # Add timezone info if checked_at is provided
+        if checked_at is not None:
+            result = result.replace(tzinfo=checked_at.tzinfo)
+        return result
 
     def notification_status(
         self, seatmap: Seatmap, checked_at: datetime

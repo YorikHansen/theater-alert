@@ -330,7 +330,7 @@ class Database:
         
         for event in events:
             # Calculate when this event will be exactly 3 days away
-            check_time = event.advance_check_time(3 * 24)
+            check_time = event.advance_check_time(checked_at, 3 * 24)
             minutes_until = int((check_time - checked_at).total_seconds() / 60)
             
             # Only include if within the next 4 days window and in the future
