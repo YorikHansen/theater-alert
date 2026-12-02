@@ -123,7 +123,12 @@ class TheaterBrowser:
             try:
                 await page.wait_for_selector('li[data-original-value]', timeout=30_000)
             except PlaywrightTimeoutError:
-                await page.wait_for_selector('#seatmap[ready="true"]', timeout=30_000)
+                try:
+                    await page.wait_for_selector(
+                        '#seatmap[ready="true"]', timeout=30_000
+                    )
+                except PlaywrightTimeoutError:
+                    pass
 
             image = await self._capture_leaflet_canvas(page)
             if image is None:
@@ -282,7 +287,11 @@ class TheaterBrowser:
             if image.size != (tile_width, tile_height):
                 image = image.resize((tile_width, tile_height))
             rgba = image.convert('RGBA')
-            canvas.paste(rgba.convert('RGB'), (int(tile['x']), int(tile['y'])), rgba.getchannel('A'))
+            canvas.paste(
+                rgba.convert('RGB'),
+                (int(tile['x']), int(tile['y'])),
+                rgba.getchannel('A'),
+            )
             pasted += 1
         if not pasted:
             return None

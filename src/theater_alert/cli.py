@@ -7,6 +7,7 @@ import logging
 import os
 
 import typer
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from theater_alert import __version__
 from theater_alert.app import check_once, serve
@@ -27,7 +28,9 @@ app = typer.Typer(
 @app.callback()
 def common(
     ctx: typer.Context,
-    headed: bool = typer.Option(False, '--headed', is_flag=True, help='Show the Chromium window.'),
+    headed: bool = typer.Option(
+        False, '--headed', is_flag=True, help='Show the Chromium window.'
+    ),
 ) -> None:
     ctx.obj = headed
 
@@ -44,7 +47,9 @@ def _configure_logging() -> None:
 
 
 async def _find_event(browser: TheaterBrowser, event_id: str) -> Event | None:
-    return next((event for event in await browser.list_events() if event.id == event_id), None)
+    return next(
+        (event for event in await browser.list_events() if event.id == event_id), None
+    )
 
 
 async def _scrape(headless: bool = True) -> None:
@@ -99,7 +104,10 @@ async def _render(event_id: str, headless: bool = True) -> None:
         try:
             await browser._open_base(page)
             await page.goto(event.url or BASE_URL)
-            await page.wait_for_selector('img.leaflet-tile-loaded', timeout=15_000)
+            try:
+                await page.wait_for_selector('img.leaflet-tile-loaded', timeout=15_000)
+            except PlaywrightTimeoutError:
+                pass
             layout = await TheaterBrowser._read_map_tiles(page)
         finally:
             await page.close()
@@ -163,7 +171,9 @@ def render(
 @app.command()
 def check(
     ctx: typer.Context,
-    force: bool = typer.Option(False, '--force', help='Refetch and process everything, even if unchanged.'),
+    force: bool = typer.Option(
+        False, '--force', help='Refetch and process everything, even if unchanged.'
+    ),
 ) -> None:
     '''Trigger an immediate availability check.'''
     _configure_logging()
