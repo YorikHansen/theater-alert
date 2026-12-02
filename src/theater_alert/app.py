@@ -65,6 +65,11 @@ async def advance_check_forever(engine: AlertEngine, discord: DiscordNotifier) -
             if marked > 0:
                 LOGGER.info('Marked %s events as past', marked)
             
+            # Check sold out events that might need to be marked as past
+            marked_sold_out = await engine.check_sold_out_past_events()
+            if marked_sold_out > 0:
+                LOGGER.info('Marked %s sold out events as past', marked_sold_out)
+            
             # Calculate when to check next based on events that need checking
             checked_at = now()
             delay_minutes = engine.database.next_advance_check_delay(checked_at)

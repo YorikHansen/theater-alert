@@ -87,6 +87,8 @@ class Database:
                     first_seen TEXT NOT NULL,
                     last_checked TEXT NOT NULL,
                     active INTEGER NOT NULL DEFAULT 1,
+                    past INTEGER NOT NULL DEFAULT 0,
+                    sold_out INTEGER NOT NULL DEFAULT 0,
                     start_redrawn INTEGER NOT NULL DEFAULT 0,
                     advance_checked INTEGER NOT NULL DEFAULT 0
                 );
@@ -116,6 +118,20 @@ class Database:
             columns = {row['name'] for row in cursor.execute('PRAGMA table_info(events)')}
             if 'url' not in columns:
                 cursor.execute("ALTER TABLE events ADD COLUMN url TEXT NOT NULL DEFAULT ''")
+            if 'past' not in columns:
+                cursor.execute('ALTER TABLE events ADD COLUMN past INTEGER NOT NULL DEFAULT 0')
+                # Migrate existing past events to the past flag
+                # Events that have already started (based on last_checked) should be marked as past
+                cursor.execute('''
+                    UPDATE events SET past = 1
+                    WHERE active = 1
+                      AND (
+                          event_date < date('now')
+                          OR (event_date = date('now') AND event_time < time('now'))
+                      )
+                ''')
+            if 'sold_out' not in columns:
+                cursor.execute('ALTER TABLE events ADD COLUMN sold_out INTEGER NOT NULL DEFAULT 0')
             if 'start_redrawn' not in columns:
                 cursor.execute(
                     'ALTER TABLE events ADD COLUMN start_redrawn INTEGER NOT NULL DEFAULT 0'
@@ -125,14 +141,14 @@ class Database:
                     'ALTER TABLE events ADD COLUMN advance_checked INTEGER NOT NULL DEFAULT 0'
                 )
 
-    def save_event(self, event: Event, seatmap: Seatmap, checked_at: datetime) -> EventState:
+    def save_event(self, event: Event, seatmap: Seatmap, checked_at: datetime, is_past: bool = False, is_sold_out: bool = False) -> EventState:
         '''Store the current state of an event and report new/changed data.'''
         fingerprint = seatmap.fingerprint
         timestamp = checked_at.isoformat()
         with self._cursor() as cursor:
             row = cursor.execute(
                 '''
-                SELECT active, seatmap_hash, production_id, title, event_date, event_time, location, url
+                SELECT active, past, sold_out, seatmap_hash, production_id, title, event_date, event_time, location, url
                 FROM events WHERE event_id = ?
                 ''',
                 (event.id,),
@@ -156,8 +172,8 @@ class Database:
                 '''
                 INSERT INTO events (
                     event_id, production_id, title, event_date, event_time, location, url,
-                    seatmap, seatmap_hash, available, first_seen, last_checked, active
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    seatmap, seatmap_hash, available, first_seen, last_checked, active, past, sold_out
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(event_id) DO UPDATE SET
                     production_id = excluded.production_id,
                     title = excluded.title,
@@ -169,7 +185,9 @@ class Database:
                     seatmap_hash = excluded.seatmap_hash,
                     available = excluded.available,
                     last_checked = excluded.last_checked,
-                    active = 1
+                    active = 1,
+                    past = excluded.past,
+                    sold_out = excluded.sold_out
                 ''',
                 (
                     event.id,
@@ -184,6 +202,9 @@ class Database:
                     int(seatmap.available),
                     timestamp,
                     timestamp,
+                    1,
+                    1 if is_past else 0,
+                    1 if is_sold_out else 0,
                 ),
             )
             if is_new:
@@ -230,6 +251,11 @@ class Database:
                 UPDATE events SET advance_checked = 0
                 WHERE advance_checked = 1 AND active = 0
             ''')
+            # Clear past flag for inactive events so they can be rechecked if they return
+            cursor.execute('''
+                UPDATE events SET past = 0
+                WHERE past = 1 AND active = 0
+            ''')
 
     def get_event(self, event_id: str) -> Event | None:
         with self._cursor() as cursor:
@@ -248,7 +274,7 @@ class Database:
             ).fetchone()
         return self._parse_timestamp(row['last_checked']) if row else None
 
-    def cached_events(self) -> list[tuple[Event, bool, bool, datetime]]:
+    def cached_events(self) -> list[tuple[Event, bool, bool, bool, bool, datetime]]:
         with self._cursor() as cursor:
             rows = cursor.execute(
                 'SELECT * FROM events ORDER BY event_date, event_time, event_id'
@@ -258,6 +284,8 @@ class Database:
                 self._event_from_row(row),
                 bool(row['active']),
                 bool(row['available']),
+                bool(row['past']),
+                bool(row['sold_out']),
                 self._parse_timestamp(row['last_checked']),
             )
             for row in rows
@@ -269,6 +297,7 @@ class Database:
                 '''
                 SELECT e.* FROM events e
                 WHERE e.start_redrawn = 0
+                  AND e.past = 0
                   AND EXISTS (SELECT 1 FROM messages m WHERE m.event_id = e.event_id)
                 ORDER BY e.event_date, e.event_time, e.event_id
                 '''
@@ -282,12 +311,46 @@ class Database:
             rows = cursor.execute(
                 '''
                 SELECT * FROM events 
-                WHERE active = 1 
+                WHERE active = 1 AND past = 0
                 ORDER BY event_date, event_time, event_id
                 '''
             ).fetchall()
         events = [self._event_from_row(row) for row in rows]
         return [event for event in events if event.is_within_hours(checked_at, hours)]
+    
+    def events_to_check(self, checked_at: datetime) -> list[Event]:
+        '''Get events that should be checked (active and past, but not sold out).
+        
+        Sold out events are not in this list because they need special handling.
+        '''
+        with self._cursor() as cursor:
+            rows = cursor.execute(
+                '''
+                SELECT * FROM events 
+                WHERE active = 1 AND past = 0 AND sold_out = 0
+                ORDER BY event_date, event_time, event_id
+                '''
+            ).fetchall()
+        events = [self._event_from_row(row) for row in rows]
+        # Filter by hours - sold out events are excluded from this method
+        return [event for event in events if event.is_within_hours(checked_at, 3 * 24)]
+    
+    def get_sold_out_events_within_window(self, checked_at: datetime) -> list[Event]:
+        '''Get sold out events that are within the notification window and should be checked.
+        
+        These events should be queried to see if tickets become available.
+        '''
+        with self._cursor() as cursor:
+            rows = cursor.execute(
+                '''
+                SELECT * FROM events 
+                WHERE active = 1 AND past = 0 AND sold_out = 1
+                ORDER BY event_date, event_time, event_id
+                '''
+            ).fetchall()
+        events = [self._event_from_row(row) for row in rows]
+        # Filter by hours - only check sold out events within the notification window
+        return [event for event in events if event.is_within_hours(checked_at, 3 * 24)]
 
     def mark_start_redrawn(self, event_id: str) -> None:
         with self._cursor() as cursor:
@@ -304,13 +367,29 @@ class Database:
                 (event_id,),
             )
 
+    def mark_past(self, event_id: str) -> None:
+        '''Mark an event as past so it won't be investigated anymore.'''
+        with self._cursor() as cursor:
+            cursor.execute(
+                'UPDATE events SET past = 1 WHERE event_id = ?',
+                (event_id,),
+            )
+    
+    def clear_sold_out(self, event_id: str) -> None:
+        '''Clear the sold out flag for an event.'''
+        with self._cursor() as cursor:
+            cursor.execute(
+                'UPDATE events SET sold_out = 0 WHERE event_id = ?',
+                (event_id,),
+            )
+
     def needs_advance_check(self, checked_at: datetime, hours: int = 3 * 24) -> list[Event]:
         '''Get events that need advance checking (not yet checked and within 4 days).'''
         with self._cursor() as cursor:
             rows = cursor.execute(
                 '''
                 SELECT * FROM events 
-                WHERE active = 1 
+                WHERE active = 1 AND past = 0 AND sold_out = 0
                   AND advance_checked = 0
                 ORDER BY event_date, event_time, event_id
                 '''
@@ -372,10 +451,15 @@ class Database:
     
     def events_to_mark_past(self, checked_at: datetime) -> list[Event]:
         '''Get events that should be marked as past (as soon as they start).'''
-        events = self.cached_events()
+        # Get all active events that aren't already marked as past
+        with self._cursor() as cursor:
+            rows = cursor.execute(
+                'SELECT * FROM events WHERE active = 1 AND past = 0 ORDER BY event_date, event_time, event_id'
+            ).fetchall()
+        events = [self._event_from_row(row) for row in rows]
         results = []
         
-        for event, _, _, _ in events:
+        for event in events:
             # Check if event has started (is_past now includes the start minute)
             if event.is_past(checked_at):
                 results.append(event)
@@ -388,10 +472,15 @@ class Database:
         Returns the number of seconds to wait until the earliest event starts.
         Returns 30 seconds if no events need marking soon.
         '''
-        events = self.cached_events()
+        # Get active events that aren't already marked as past
+        with self._cursor() as cursor:
+            rows = cursor.execute(
+                'SELECT * FROM events WHERE active = 1 AND past = 0 ORDER BY event_date, event_time, event_id'
+            ).fetchall()
+        events = [self._event_from_row(row) for row in rows]
         min_delay = None  # Track minimum delay
         
-        for event, _, _, _ in events:
+        for event in events:
             if not event.is_past(checked_at):
                 # Calculate when this event will start
                 event_dt = datetime.combine(event.date, datetime.strptime(event.time, '%H:%M').time())
@@ -426,6 +515,22 @@ class Database:
             location=row['location'],
             url=row['url'],
         )
+
+    def is_event_past(self, event_id: str) -> bool:
+        '''Check if an event is marked as past.'''
+        with self._cursor() as cursor:
+            row = cursor.execute(
+                'SELECT past FROM events WHERE event_id = ?', (event_id,)
+            ).fetchone()
+        return row is not None and bool(row['past'])
+
+    def is_event_sold_out(self, event_id: str) -> bool:
+        '''Check if an event is marked as sold out.'''
+        with self._cursor() as cursor:
+            row = cursor.execute(
+                'SELECT sold_out FROM events WHERE event_id = ?', (event_id,)
+            ).fetchone()
+        return row is not None and bool(row['sold_out'])
 
     def get_messages(self, event_id: str) -> list[MessageRef]:
         with self._cursor() as cursor:

@@ -55,6 +55,11 @@ class AlertEngine:
             if marked > 0:
                 LOGGER.info('Marked %s events as past', marked)
             
+            # Check sold out events that might need to be marked as past
+            marked_sold_out = await self.check_sold_out_past_events()
+            if marked_sold_out > 0:
+                LOGGER.info('Marked %s sold out events as past', marked_sold_out)
+            
             report = await self._check_impl(force=force)
             
             return report
@@ -80,8 +85,14 @@ class AlertEngine:
         for event in events:
             active_ids.add(event.id)
             try:
+                # Check if this event should be marked as past (already started)
+                is_past = event.is_past(checked_at)
+                
+                # Get the current state to check if it was sold out
+                was_sold_out = self.database.is_event_sold_out(event.id) if not is_past else False
+                
                 seatmap = await self.browser.fetch_seatmap(event)
-                state = self.database.save_event(event, seatmap, checked_at)
+                state = self.database.save_event(event, seatmap, checked_at, is_past=is_past)
                 report.events += 1
 
                 existing = self.database.get_messages(event.id)
@@ -97,9 +108,19 @@ class AlertEngine:
                     report.messages_updated += await self._update_messages(
                         event, seatmap, existing, checked_at
                     )
-                if seatmap.available and event.is_within_hours(checked_at, 3 * 24):
-                    # Only notify if event is within the 3-day window (cheaper tickets)
-                    # Events further out are tracked but notifications are suppressed
+                
+                # Skip notifications for past events
+                if not is_past:
+                    # Clear sold out flag if the event shows up in the big query
+                    # and has available seats (tickets became available)
+                    if was_sold_out and seatmap.available:
+                        self.database.clear_sold_out(event.id)
+                        LOGGER.info('Event %s has available seats again', event.id)
+                    
+                    # Skip notifications for sold out events, but still update messages
+                    if seatmap.available and event.is_within_hours(checked_at, 3 * 24):
+                        # Only notify if event is within the 3-day window (cheaper tickets)
+                        # Events further out are tracked but notifications are suppressed
                         recipients = subscribed_users(self.database.all_rules(), event.production_id)
                         notified = {message.user_id for message in existing}
                         missing = [user_id for user_id in recipients if user_id not in notified]
@@ -114,29 +135,110 @@ class AlertEngine:
                 LOGGER.exception('Could not check event %s', event.id)
 
         self.database.mark_inactive_except(active_ids)
+        
+        # Check sold out events that are within the window but not in the current big query
+        # These events should still be queried to see if tickets become available
+        sold_out_events = self.database.get_sold_out_events_within_window(checked_at)
+        for event in sold_out_events:
+            if event.id not in active_ids:
+                # This event was sold out and is now missing from the big query
+                # Check if it's still sold out or if tickets became available
+                try:
+                    seatmap = await self.browser.fetch_seatmap(event)
+                    is_past = event.is_past(checked_at)
+                    is_sold_out = not seatmap.available
+                    self.database.save_event(event, seatmap, checked_at, is_past=is_past, is_sold_out=is_sold_out)
+                    report.events += 1
+                    
+                    existing = self.database.get_messages(event.id)
+                    
+                    # Update messages to reflect current status
+                    if existing:
+                        report.messages_updated += await self._update_messages(
+                            event, seatmap, existing, checked_at
+                        )
+                    
+                    # Clear sold out flag if tickets became available
+                    if seatmap.available:
+                        self.database.clear_sold_out(event.id)
+                        LOGGER.info('Event %s has available seats again (was sold out)', event.id)
+                        
+                        # Notify subscribers if event is within the 3-day window
+                        if event.is_within_hours(checked_at, 3 * 24):
+                            recipients = subscribed_users(self.database.all_rules(), event.production_id)
+                            notified = {message.user_id for message in existing}
+                            missing = [user_id for user_id in recipients if user_id not in notified]
+                            if missing:
+                                report.messages_sent += await self._notify_subscribers(
+                                    event, seatmap, missing, checked_at
+                                )
+                    else:
+                        # Still sold out, mark it again
+                        LOGGER.info('Event %s is still sold out', event.id)
+                    
+                    if self.fetch_delay:
+                        await asyncio.sleep(self.fetch_delay)
+                except Exception:
+                    LOGGER.exception('Could not check sold out event %s', event.id)
+        
         return report
 
     async def redraw_messages(self) -> int:
         '''Redraw all stored messages from cached data without checking the webshop.'''
-        return await self._redraw(self.database.all_messages())
+        checked_at = now()
+        messages = self.database.all_messages()
+        # Filter out past events (they're still in DB for buttons but shouldn't be redrawn)
+        messages = [
+            message for message in messages
+            if not self.database.is_event_past(message.event_id)
+        ]
+        return await self._redraw(messages, checked_at)
 
     async def redraw_starting_events(self) -> int:
         '''Redraw messages of events that started and have not been updated yet.'''
-        events = self.database.events_to_redraw_at_start(now())
+        checked_at = now()
+        events = self.database.events_to_redraw_at_start(checked_at)
         messages = [
             message
             for event in events
             for message in self.database.get_messages(event.id)
         ]
-        redrawn = await self._redraw(messages)
+        redrawn = await self._redraw(messages, checked_at)
         for event in events:
             self.database.mark_start_redrawn(event.id)
+        return redrawn
+    
+    async def _redraw(self, messages: list[MessageRef], checked_at: datetime | None = None) -> int:
+        '''Redraw messages using the provided checked_at time.'''
+        if checked_at is None:
+            checked_at = now()
+        rules = self.database.all_rules()
+        redrawn = 0
+        for message in messages:
+            event = self.database.get_event(message.event_id)
+            if event is None:
+                continue
+            seatmap = self.database.event_seatmap(event.id)
+            status_at = now()
+            subscribed = is_subscribed(rules.get(message.user_id, {}), event.production_id)
+            image = render_seatmap_image(event, seatmap, checked_at, status_at=status_at)
+            payload = build_message(
+                event, seatmap, checked_at, subscribed=subscribed, status_at=status_at
+            )
+            try:
+                await self.discord.edit_message(
+                    message.channel_id, message.message_id, payload, image=image
+                )
+                redrawn += 1
+            except Exception:
+                LOGGER.exception('Could not redraw message %s', message.message_id)
         return redrawn
     
     async def mark_past_events(self) -> int:
         '''Mark events as past as soon as they start (within 1 minute).
         
         This updates messages to show "Past" status immediately after the event begins.
+        Also marks events as past so they won't be investigated anymore.
         '''
         checked_at = now()
         events = self.database.events_to_mark_past(checked_at)
@@ -158,12 +260,58 @@ class AlertEngine:
                         except DiscordError:
                             pass
                     self.database.mark_start_redrawn(event.id)
+                    self.database.mark_past(event.id)
+                    self.database.clear_sold_out(event.id)  # Clear sold out flag for past events
                     marked += 1
             except Exception:
                 LOGGER.exception('Could not mark event %s as past', event.id)
         
         if marked > 0:
             LOGGER.info('Marked %s events as past', marked)
+        
+        return marked
+    
+    async def check_sold_out_past_events(self) -> int:
+        '''Check sold out events and mark them as past if their start time has passed.
+        
+        This handles the case where sold out events might not be in the active_events list
+        but should still be marked as past when their time has passed.
+        '''
+        checked_at = now()
+        # Get all events that are sold out but not yet marked as past
+        with self.database._cursor() as cursor:
+            rows = cursor.execute(
+                'SELECT * FROM events WHERE sold_out = 1 AND past = 0'
+            ).fetchall()
+        events = [self.database._event_from_row(row) for row in rows]
+        marked = 0
+        
+        for event in events:
+            if event.is_past(checked_at):
+                try:
+                    # Get the current seatmap to update messages
+                    seatmap = self.database.event_seatmap(event.id)
+                    
+                    # Update messages to show "past" status
+                    existing = self.database.get_messages(event.id)
+                    if existing:
+                        for message in existing:
+                            try:
+                                await self._update_messages(
+                                    event, seatmap, [message], checked_at
+                                )
+                            except DiscordError:
+                                pass
+                        self.database.mark_start_redrawn(event.id)
+                        self.database.mark_past(event.id)
+                        self.database.clear_sold_out(event.id)  # Clear sold out flag for past events
+                        marked += 1
+                        LOGGER.info('Event %s has started and was marked as past (was sold out)', event.id)
+                except Exception:
+                    LOGGER.exception('Could not mark sold out event %s as past', event.id)
+        
+        if marked > 0:
+            LOGGER.info('Marked %s sold out events as past', marked)
         
         return marked
 
@@ -186,9 +334,13 @@ class AlertEngine:
             # Only check if the event is due (minutes_until_check <= 1 means within 1 minute)
             if minutes_until_check <= 1:
                 try:
+                    # Check if this event should be marked as past (already started)
+                    is_past = event.is_past(checked_at)
+                    
                     # Always fetch the latest seatmap to check availability
                     seatmap = await self.browser.fetch_seatmap(event)
-                    self.database.save_event(event, seatmap, checked_at)
+                    is_sold_out = not seatmap.available
+                    self.database.save_event(event, seatmap, checked_at, is_past=is_past, is_sold_out=is_sold_out)
                     
                     existing = self.database.get_messages(event.id)
                     
@@ -197,12 +349,17 @@ class AlertEngine:
                         updated += await self._update_messages(event, seatmap, existing, checked_at)
                     
                     # Send new notifications if there are available seats and no existing messages
-                    if seatmap.available and not existing:
+                    # Skip for past events
+                    if not is_past and seatmap.available and not existing:
                         recipients = subscribed_users(self.database.all_rules(), event.production_id)
                         sent += await self._notify_subscribers(event, seatmap, recipients, checked_at)
                     
                     # Mark this event as advance-checked so it won't be checked again
                     self.database.mark_advance_checked(event.id)
+                    
+                    # Mark as past if it has started
+                    if is_past:
+                        self.database.mark_past(event.id)
                     
                 except Exception:
                     LOGGER.exception('Could not check event %s', event.id)
@@ -216,30 +373,6 @@ class AlertEngine:
             LOGGER.info('Advance check: %s messages sent, %s updated for events 3 days away', sent, updated)
         
         return sent + updated
-
-    async def _redraw(self, messages: list[MessageRef]) -> int:
-        rules = self.database.all_rules()
-        redrawn = 0
-        for message in messages:
-            event = self.database.get_event(message.event_id)
-            if event is None:
-                continue
-            seatmap = self.database.event_seatmap(event.id)
-            checked_at = self.database.event_last_checked(event.id) or now()
-            status_at = now()
-            subscribed = is_subscribed(rules.get(message.user_id, {}), event.production_id)
-            image = render_seatmap_image(event, seatmap, checked_at, status_at=status_at)
-            payload = build_message(
-                event, seatmap, checked_at, subscribed=subscribed, status_at=status_at
-            )
-            try:
-                await self.discord.edit_message(
-                    message.channel_id, message.message_id, payload, image=image
-                )
-                redrawn += 1
-            except Exception:
-                LOGGER.exception('Could not redraw message %s', message.message_id)
-        return redrawn
 
     async def _discard_messages(self, messages: list[MessageRef]) -> None:
         '''Remove messages of an event that re-entered the notification window.'''
@@ -293,6 +426,9 @@ class AlertEngine:
             events = self.database.active_available_events(production_id)
         sent = 0
         for event in events:
+            # Skip past events
+            if self.database.is_event_past(event.id):
+                continue
             if not is_subscribed(rules, event.production_id):
                 continue
             if self.database.has_message(event.id, user_id):
