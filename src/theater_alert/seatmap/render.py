@@ -22,9 +22,18 @@ def render_seatmap_image(
     seatmap: Seatmap,
     checked_at: datetime,
     status_at: datetime | None = None,
+    use_event_background: bool = True,
 ) -> bytes:
-    '''Return the seatmap image with a status stamp for sold out or past events.'''
-    image = _load_image(seatmap)
+    '''Return the seatmap image with a status stamp for sold out or past events.
+    
+    Args:
+        event: The event to render
+        seatmap: The seatmap data and optional screenshot
+        checked_at: When the check was performed
+        status_at: When to determine the status (defaults to checked_at)
+        use_event_background: If True and no screenshot exists, fetch from event URL
+    '''
+    image = _load_image(seatmap, event if use_event_background else None)
     status = event.notification_status(seatmap, status_at or checked_at)
     if status in STAMPS:
         text, color = STAMPS[status]
@@ -32,7 +41,71 @@ def render_seatmap_image(
     return _encode(image)
 
 
-def _load_image(seatmap: Seatmap) -> Image.Image:
+async def _fetch_eventim_seatmap(event: Event) -> bytes | None:
+    """Fetch the seatmap image from the eventim website."""
+    from playwright.async_api import async_playwright
+
+    from theater_alert.theater.client import USER_AGENT, VIEWPORT
+    
+    page = None
+    try:
+        playwright = await async_playwright().start()
+        browser = await playwright.chromium.launch(headless=True)
+        context = await browser.new_context(
+            locale='de-DE',
+            timezone_id='Europe/Berlin',
+            viewport=VIEWPORT,
+            screen=VIEWPORT,
+            device_scale_factor=1,
+            is_mobile=False,
+            has_touch=False,
+            user_agent=USER_AGENT,
+        )
+        page = await context.new_page()
+        
+        # Navigate to the event's seatmap page
+        await page.goto(event.url or event.ticket_url)
+        await page.wait_for_selector('.leaflet-container', timeout=30_000)
+        
+        # Hide controls
+        try:
+            await page.add_style_tag(
+                content='.leaflet-control-container { display: none !important; }'
+            )
+        except Exception:
+            pass
+        
+        # Wait for tiles to load
+        await page.wait_for_timeout(2000)
+        
+        # Try different selectors to capture the seatmap
+        for selector in ('.leaflet-container', '#seatmap', '.leaflet-map-pane'):
+            try:
+                image_bytes = await page.locator(selector).screenshot(
+                    type='png',
+                    timeout=15_000,
+                    animations='disabled',
+                )
+                await browser.close()
+                await playwright.stop()
+                return image_bytes
+            except Exception:
+                continue
+        
+        await browser.close()
+        await playwright.stop()
+    except Exception:
+        # Silently fail - we'll use the fallback blank background
+        if page:
+            try:
+                await page.close()
+            except Exception:
+                pass
+    
+    return None
+
+
+def _load_image(seatmap: Seatmap, event: Event | None = None) -> Image.Image:
     if seatmap.screenshot:
         try:
             image = Image.open(io.BytesIO(seatmap.screenshot))
@@ -40,6 +113,20 @@ def _load_image(seatmap: Seatmap) -> Image.Image:
             return image.convert('RGB')
         except (UnidentifiedImageError, OSError, ValueError):
             pass
+    
+    # If no screenshot and event is provided, try to fetch from eventim
+    if event:
+        import asyncio
+        try:
+            seatmap_bytes = asyncio.run(_fetch_eventim_seatmap(event))
+            if seatmap_bytes:
+                image = Image.open(io.BytesIO(seatmap_bytes))
+                image.load()
+                return image.convert('RGB')
+        except Exception:
+            pass
+    
+    # For sold out events without a screenshot, use a blank dark background
     return Image.new('RGB', BLANK_SIZE, '#151a20')
 
 
@@ -49,9 +136,11 @@ def _grayscale(image: Image.Image) -> Image.Image:
 
 def _font(size: int) -> ImageFont.ImageFont:
     try:
-        return ImageFont.load_default(size=size)
+        font = ImageFont.load_default(size=size)
     except TypeError:
-        return ImageFont.load_default()
+        font = ImageFont.load_default()
+    # Type checker doesn't know load_default returns ImageFont
+    return font  # type: ignore[return-value]
 
 
 def _stamp(image: Image.Image, text: str, color: str) -> Image.Image:

@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from theater_alert.config import BASE_URL
 
+WHEELCHAIR_GROUP_KEYWORD = 'rollstuhl'
+
 
 @dataclass(frozen=True)
 
@@ -28,6 +30,11 @@ class SeatGroup:
     @property
     def price_label(self) -> str:
         return f'{self.price:.2f} €'.replace('.', ',')
+
+    @property
+    def is_wheelchair(self) -> bool:
+        '''Whether this group holds wheelchair spaces rather than regular seats.'''
+        return WHEELCHAIR_GROUP_KEYWORD in self.name.casefold()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -61,8 +68,13 @@ class Seatmap:
     screenshot: bytes | None = field(default=None, compare=False, repr=False)
 
     @property
+    def regular_groups(self) -> tuple[SeatGroup, ...]:
+        '''Seat groups with regular seats, excluding wheelchair places.'''
+        return tuple(group for group in self.groups if not group.is_wheelchair)
+
+    @property
     def available(self) -> bool:
-        return bool(self.groups) and any(group.available for group in self.groups)
+        return any(group.available for group in self.regular_groups)
 
     @property
     def fingerprint(self) -> str:
