@@ -11,7 +11,11 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from theater_alert import __version__
 from theater_alert.app import check_once, serve
-from theater_alert.config import BASE_URL, DATA_DIR, now
+from theater_alert.config import (
+    BASE_URL,
+    DATA_DIR,
+    now,
+)
 from theater_alert.database.store import Database
 from theater_alert.discord.api import DiscordClient
 from theater_alert.models import Event

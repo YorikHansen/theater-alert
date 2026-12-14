@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
-from theater_alert.config import DATABASE_PATH, now
+from theater_alert.config import DATABASE_PATH, KULTURTICKET_WINDOW_DAYS, now
 from theater_alert.models import Event, Seatmap
 
 WILDCARD = '*'
@@ -139,6 +139,14 @@ class Database:
             if 'advance_checked' not in columns:
                 cursor.execute(
                     'ALTER TABLE events ADD COLUMN advance_checked INTEGER NOT NULL DEFAULT 0'
+                )
+            if 'kulturticket' not in columns:
+                cursor.execute(
+                    'ALTER TABLE events ADD COLUMN kulturticket INTEGER NOT NULL DEFAULT 0'
+                )
+            if 'kulturticket_checked' not in columns:
+                cursor.execute(
+                    'ALTER TABLE events ADD COLUMN kulturticket_checked INTEGER NOT NULL DEFAULT 0'
                 )
 
     def save_event(self, event: Event, seatmap: Seatmap, checked_at: datetime, is_past: bool = False, is_sold_out: bool = False) -> EventState:
@@ -274,7 +282,12 @@ class Database:
             ).fetchone()
         return self._parse_timestamp(row['last_checked']) if row else None
 
-    def cached_events(self) -> list[tuple[Event, bool, bool, bool, bool, datetime]]:
+    def cached_events(self) -> list[tuple[Event, bool, bool, bool, bool, datetime, bool | None]]:
+        '''All cached events with their state flags.
+
+        The last value is the Kulturticket support: True/False once the event
+        has been checked, None if it has not been checked yet.
+        '''
         with self._cursor() as cursor:
             rows = cursor.execute(
                 'SELECT * FROM events ORDER BY event_date, event_time, event_id'
@@ -287,6 +300,7 @@ class Database:
                 bool(row['past']),
                 bool(row['sold_out']),
                 self._parse_timestamp(row['last_checked']),
+                (bool(row['kulturticket']) if row['kulturticket_checked'] else None),
             )
             for row in rows
         ]
@@ -531,6 +545,53 @@ class Database:
                 'SELECT sold_out FROM events WHERE event_id = ?', (event_id,)
             ).fetchone()
         return row is not None and bool(row['sold_out'])
+
+    def is_event_kulturticket_checked(self, event_id: str) -> bool:
+        '''Check if the Kulturticket support of an event is known.'''
+        with self._cursor() as cursor:
+            row = cursor.execute(
+                'SELECT kulturticket_checked FROM events WHERE event_id = ?',
+                (event_id,),
+            ).fetchone()
+        return row is not None and bool(row['kulturticket_checked'])
+
+    def event_kulturticket(self, event_id: str) -> bool | None:
+        '''Whether the event accepts the Kulturticket; None if never checked.'''
+        with self._cursor() as cursor:
+            row = cursor.execute(
+                'SELECT kulturticket, kulturticket_checked FROM events WHERE event_id = ?',
+                (event_id,),
+            ).fetchone()
+        if row is None or not row['kulturticket_checked']:
+            return None
+        return bool(row['kulturticket'])
+
+    def set_event_kulturticket(self, event_id: str, supported: bool) -> None:
+        '''Store the Kulturticket check result for an event.'''
+        with self._cursor() as cursor:
+            cursor.execute(
+                'UPDATE events SET kulturticket = ?, kulturticket_checked = 1 '
+                'WHERE event_id = ?',
+                (1 if supported else 0, event_id),
+            )
+
+    def events_needing_kulturticket_check(self, checked_at: datetime) -> list[Event]:
+        '''Events for which the Kulturticket support is still unknown.
+
+        Only active events that are not past, not sold out and inside the
+        three day window can be checked at all.
+        '''
+        with self._cursor() as cursor:
+            rows = cursor.execute(
+                '''
+                SELECT * FROM events
+                WHERE active = 1 AND past = 0 AND sold_out = 0 AND kulturticket_checked = 0
+                ORDER BY event_date, event_time, event_id
+                '''
+            ).fetchall()
+        events = [self._event_from_row(row) for row in rows]
+        window_hours = KULTURTICKET_WINDOW_DAYS * 24
+        return [event for event in events if event.is_within_hours(checked_at, window_hours)]
 
     def get_messages(self, event_id: str) -> list[MessageRef]:
         with self._cursor() as cursor:

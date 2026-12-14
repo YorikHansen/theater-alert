@@ -6,6 +6,7 @@ import asyncio
 import io
 import logging
 from datetime import date
+from pathlib import Path
 from typing import Any, Self
 
 from PIL import Image, UnidentifiedImageError
@@ -66,20 +67,31 @@ class TheaterBrowser:
         else:
             self._browser = await self._playwright.chromium.launch(headless=False)
 
-        self._context = await self._browser.new_context(
-            locale='de-DE',
-            timezone_id='Europe/Berlin',
-            viewport=VIEWPORT,
-            screen=VIEWPORT,
-            device_scale_factor=1,
-            is_mobile=False,
-            has_touch=False,
-            user_agent=USER_AGENT,
-            extra_http_headers={'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8'},
-        )
-        await self._context.add_init_script(
+        self._context = await self.new_context()
+
+    async def new_context(self, storage_state: str | Path | None = None) -> BrowserContext:
+        '''Create a browser context, optionally from a saved storage state.'''
+        if self._browser is None:
+            raise RuntimeError('Browser has not been started.')
+
+        options: dict[str, Any] = {
+            'locale': 'de-DE',
+            'timezone_id': 'Europe/Berlin',
+            'viewport': VIEWPORT,
+            'screen': VIEWPORT,
+            'device_scale_factor': 1,
+            'is_mobile': False,
+            'has_touch': False,
+            'user_agent': USER_AGENT,
+            'extra_http_headers': {'Accept-Language': 'de-DE,de;q=0.9,en;q=0.8'},
+        }
+        if storage_state is not None:
+            options['storage_state'] = str(storage_state)
+        context = await self._browser.new_context(**options)
+        await context.add_init_script(
             "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });"
         )
+        return context
 
     async def new_page(self) -> Page:
         '''Create a new page within the current session.'''

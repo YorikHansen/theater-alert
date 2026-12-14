@@ -7,7 +7,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime
 
-from theater_alert.config import EVENT_WINDOW_DAYS, now
+from theater_alert.config import EVENT_WINDOW_DAYS, KULTURTICKET_WINDOW_DAYS, now
 from theater_alert.database.store import WILDCARD, Database, MessageRef
 from theater_alert.discord.api import DiscordError, DiscordNotifier
 from theater_alert.discord.messages import build_message
@@ -15,6 +15,7 @@ from theater_alert.models import Event, Seatmap
 from theater_alert.seatmap.render import render_seatmap_image
 from theater_alert.subscriptions.rules import is_subscribed, subscribed_users
 from theater_alert.theater.client import TheaterBrowser
+from theater_alert.theater.login import KulturticketSession
 from theater_alert.theater.parser import events_in_window
 
 LOGGER = logging.getLogger(__name__)
@@ -40,11 +41,13 @@ class AlertEngine:
         database: Database,
         discord: DiscordNotifier,
         fetch_delay: float = 0.5,
+        kulturticket: KulturticketSession | None = None,
     ) -> None:
         self.browser = browser
         self.database = database
         self.discord = discord
         self.fetch_delay = fetch_delay
+        self.kulturticket = kulturticket
         self._lock = asyncio.Lock()
 
     async def check(self, force: bool = False) -> CheckReport:
@@ -94,6 +97,8 @@ class AlertEngine:
                 seatmap = await self.browser.fetch_seatmap(event)
                 state = self.database.save_event(event, seatmap, checked_at, is_past=is_past)
                 report.events += 1
+
+                await self._maybe_check_kulturticket(event, seatmap, is_past, checked_at)
 
                 existing = self.database.get_messages(event.id)
                 if state.is_new:
@@ -149,6 +154,8 @@ class AlertEngine:
                     is_sold_out = not seatmap.available
                     self.database.save_event(event, seatmap, checked_at, is_past=is_past, is_sold_out=is_sold_out)
                     report.events += 1
+
+                    await self._maybe_check_kulturticket(event, seatmap, is_past, checked_at)
                     
                     existing = self.database.get_messages(event.id)
                     
@@ -373,6 +380,43 @@ class AlertEngine:
             LOGGER.info('Advance check: %s messages sent, %s updated for events 3 days away', sent, updated)
         
         return sent + updated
+
+    async def _maybe_check_kulturticket(
+        self,
+        event: Event,
+        seatmap: Seatmap,
+        is_past: bool,
+        checked_at: datetime,
+    ) -> None:
+        '''Learn whether an event accepts the Kulturticket (once per event).
+
+        Only worth checking while the event is inside the three day window
+        and still has tickets available. Without a configured session this
+        is a no-op.
+        '''
+        if self.kulturticket is None:
+            return
+        if is_past or not seatmap.available:
+            return
+        window_hours = KULTURTICKET_WINDOW_DAYS * 24
+        if not event.is_within_hours(checked_at, window_hours):
+            return
+        if self.database.is_event_kulturticket_checked(event.id):
+            return
+        try:
+            supported = await self.kulturticket.check_event(event)
+        except Exception:
+            LOGGER.exception('Kulturticket check failed for event %s', event.id)
+            return
+        if supported is None:
+            return
+        self.database.set_event_kulturticket(event.id, supported)
+        LOGGER.info(
+            'Event %s (%s): Kulturticket %s',
+            event.id,
+            event.title,
+            'supported' if supported else 'not supported',
+        )
 
     async def _discard_messages(self, messages: list[MessageRef]) -> None:
         '''Remove messages of an event that re-entered the notification window.'''

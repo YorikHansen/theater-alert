@@ -18,6 +18,7 @@ from theater_alert.database.store import Database
 from theater_alert.discord.api import DiscordClient, DiscordNotifier, NullDiscordClient
 from theater_alert.discord.interactions import create_app
 from theater_alert.theater.client import TheaterBrowser
+from theater_alert.theater.login import KulturticketSession
 
 LOGGER = logging.getLogger(__name__)
 START_WATCH_INTERVAL_SECONDS = 30
@@ -123,7 +124,10 @@ async def serve(headless: bool = True) -> None:
     database.setup()
 
     async with DiscordClient() as discord, TheaterBrowser(headless=headless) as browser:
-        engine = AlertEngine(browser, database, discord)
+        kulturticket = KulturticketSession.from_environment()
+        if kulturticket is not None:
+            await kulturticket.start(browser)
+        engine = AlertEngine(browser, database, discord, kulturticket=kulturticket)
         runner = web.AppRunner(create_app(database, discord, engine))
         await runner.setup()
         site = web.TCPSite(runner, DISCORD_INTERACTIONS_HOST, DISCORD_INTERACTIONS_PORT)
@@ -145,6 +149,8 @@ async def serve(headless: bool = True) -> None:
                 task.cancel()
             await asyncio.gather(scheduler, advance_scheduler, watcher, past_watcher, return_exceptions=True)
             await runner.cleanup()
+            if kulturticket is not None:
+                await kulturticket.close()
 
 
 async def check_once(
@@ -157,5 +163,12 @@ async def check_once(
     database.setup()
     client = discord or NullDiscordClient()
     async with TheaterBrowser(headless=headless) as browser:
-        engine = AlertEngine(browser, database, client)
-        return await engine.check(force=force)
+        kulturticket = KulturticketSession.from_environment()
+        if kulturticket is not None:
+            await kulturticket.start(browser)
+        engine = AlertEngine(browser, database, client, kulturticket=kulturticket)
+        try:
+            return await engine.check(force=force)
+        finally:
+            if kulturticket is not None:
+                await kulturticket.close()

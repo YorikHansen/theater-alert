@@ -106,12 +106,14 @@ def _format_cached_events(database: Database) -> str:
     if not events:
         return 'Keine Veranstaltungen zwischengespeichert.'
     lines = [f'{len(events)} zwischengespeicherte Veranstaltungen:']
-    for event, active, available, checked_at in events:
+    for event, active, available, past, sold_out, checked_at, kulturticket in events:
         state = 'aktiv' if active else 'inaktiv'
         seats = 'verfügbar' if available else 'ausverkauft'
+        kulturticket_label = '–' if kulturticket is None else ('ja' if kulturticket else 'nein')
         lines.append(
             f'- {event.id} | {event.date_label} {event.time} | {event.title} | '
             f'{event.production_id} | {state}, {seats} | '
+            f'Kulturticket: {kulturticket_label} | '
             f'Stand {checked_at.strftime("%d.%m.%Y %H:%M")}'
         )
     return '\n'.join(lines)
