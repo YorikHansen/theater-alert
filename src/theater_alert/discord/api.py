@@ -68,7 +68,12 @@ class DiscordClient:
         self._session: aiohttp.ClientSession | None = None
 
     async def __aenter__(self) -> Self:
-        await self.start()
+        try:
+            await self.start()
+        except BaseException:
+            # Close the HTTP session so a failed start does not leak it.
+            await self.close()
+            raise
         return self
 
     async def __aexit__(self, *_: object) -> None:
@@ -119,19 +124,28 @@ class DiscordClient:
             except aiohttp.ClientError as error:
                 LOGGER.error('Discord API request %s %s failed: %s', method, path, error)
                 raise
-            if response.status == 429 and attempt < 3:
+            if response.status == 429:
                 try:
                     delay = float(json.loads(body).get('retry_after', 1))
-                except (ValueError, AttributeError):
+                except (ValueError, AttributeError, TypeError):
                     delay = 1.0
-                LOGGER.warning(
-                    'Discord API rate limited (429) on %s %s; retrying in %.1f s',
+                if attempt < 3:
+                    LOGGER.warning(
+                        'Discord API rate limited (429) on %s %s; retry %d in %.1f s',
+                        method,
+                        path,
+                        attempt + 1,
+                        delay,
+                    )
+                    await asyncio.sleep(min(max(delay, 0.1), 60))
+                    continue
+                LOGGER.error(
+                    'Discord API %s %s still rate limited after 4 attempts: %s',
                     method,
                     path,
-                    delay,
+                    body[:300],
                 )
-                await asyncio.sleep(min(max(delay, 0.1), 10))
-                continue
+                raise DiscordError(response.status, body)
             if response.status >= 400:
                 LOGGER.error(
                     'Discord API %s %s failed with HTTP %s: %s',
@@ -141,12 +155,12 @@ class DiscordClient:
                     body[:300],
                 )
                 raise DiscordError(response.status, body)
-                if not body:
-                    return None
-                try:
-                    return json.loads(body)
-                except ValueError:
-                    return body
+            if not body:
+                return None
+            try:
+                return json.loads(body)
+            except ValueError:
+                return body
 
         raise DiscordError(429, 'Rate limited after retries.')
 

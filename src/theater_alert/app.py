@@ -20,6 +20,11 @@ from theater_alert.config import (
 )
 from theater_alert.database.store import Database
 from theater_alert.discord.api import DiscordClient, DiscordNotifier, NullDiscordClient
+
+# How many times to retry starting the Discord client before giving up.
+# Backing off (instead of crash-looping) keeps us from hammering Discord,
+# which would only extend a rate limit.
+STARTUP_RETRY_ATTEMPTS = 10
 from theater_alert.discord.interactions import create_app
 from theater_alert.theater.client import TheaterBrowser
 from theater_alert.theater.login import KulturticketSession
@@ -164,62 +169,94 @@ async def watch_event_pasts(engine: AlertEngine, discord: DiscordNotifier) -> No
         await asyncio.sleep(delay_seconds)
 
 
+async def _start_discord_client() -> DiscordClient:
+    '''Start the Discord client, backing off while Discord is unreachable.'''
+    for attempt in range(1, STARTUP_RETRY_ATTEMPTS + 1):
+        client = DiscordClient()
+        try:
+            await client.start()
+        except Exception:
+            await client.close()
+            if attempt == STARTUP_RETRY_ATTEMPTS:
+                LOGGER.exception(
+                    'Giving up on the Discord client after %s attempts', attempt
+                )
+                raise
+            delay = min(30 * 2 ** (attempt - 1), 300)
+            LOGGER.error(
+                'Discord client start failed (attempt %s/%s); retrying in %s s',
+                attempt,
+                STARTUP_RETRY_ATTEMPTS,
+                delay,
+            )
+            await asyncio.sleep(delay)
+        else:
+            return client
+    raise AssertionError('unreachable')
+
+
 async def serve(headless: bool = True) -> None:
     '''Run the Discord bot, the interactions endpoint and the scheduler.'''
     database = Database()
     database.setup()
 
-    async with DiscordClient() as discord, TheaterBrowser(headless=headless) as browser:
-        kulturticket = KulturticketSession.from_environment()
-        if kulturticket is not None:
-            await kulturticket.start(browser)
-        engine = AlertEngine(browser, database, discord, kulturticket=kulturticket)
-        runner = web.AppRunner(create_app(database, discord, engine))
-        await runner.setup()
-        site = web.TCPSite(runner, DISCORD_INTERACTIONS_HOST, DISCORD_INTERACTIONS_PORT)
-        await site.start()
-        LOGGER.info(
-            'Listening for Discord interactions on port %s; checking every %s hours',
-            DISCORD_INTERACTIONS_PORT,
-            CHECK_INTERVAL_HOURS,
-        )
-        if hasattr(signal, 'SIGUSR1'):
-            faulthandler.register(signal.SIGUSR1, all_threads=True)
-            LOGGER.info(
-                'Stack dumps of all threads can be triggered with: kill -USR1 <pid>'
-            )
-
-        loop_state: dict[str, float] = {'last_beat': time.monotonic()}
-        stop_watchdog = threading.Event()
-        watchdog = threading.Thread(
-            target=_watch_event_loop,
-            args=(loop_state, stop_watchdog),
-            name='event-loop-watchdog',
-            daemon=True,
-        )
-        watchdog.start()
-
-        scheduler = asyncio.create_task(check_forever(engine, discord))
-        advance_scheduler = asyncio.create_task(advance_check_forever(engine, discord))
-        watcher = asyncio.create_task(watch_event_starts(engine, discord))
-        past_watcher = asyncio.create_task(watch_event_pasts(engine, discord))
-        heartbeat = asyncio.create_task(_heartbeat(loop_state))
+    async with TheaterBrowser(headless=headless) as browser:
+        discord = await _start_discord_client()
         try:
-            await asyncio.gather(
-                scheduler, advance_scheduler, watcher, past_watcher, heartbeat
-            )
-        finally:
-            stop_watchdog.set()
-            for task in (scheduler, advance_scheduler, watcher, past_watcher, heartbeat):
-                task.cancel()
-            await asyncio.gather(
-                scheduler, advance_scheduler, watcher, past_watcher, heartbeat,
-                return_exceptions=True,
-            )
-            watchdog.join(timeout=5)
-            await runner.cleanup()
+            kulturticket = KulturticketSession.from_environment()
             if kulturticket is not None:
-                await kulturticket.close()
+                await kulturticket.start(browser)
+            engine = AlertEngine(browser, database, discord, kulturticket=kulturticket)
+            runner = web.AppRunner(create_app(database, discord, engine))
+            await runner.setup()
+            site = web.TCPSite(runner, DISCORD_INTERACTIONS_HOST, DISCORD_INTERACTIONS_PORT)
+            await site.start()
+            LOGGER.info(
+                'Listening for Discord interactions on port %s; checking every %s hours',
+                DISCORD_INTERACTIONS_PORT,
+                CHECK_INTERVAL_HOURS,
+            )
+            if hasattr(signal, 'SIGUSR1'):
+                faulthandler.register(signal.SIGUSR1, all_threads=True)
+                LOGGER.info(
+                    'Stack dumps of all threads can be triggered with: kill -USR1 <pid>'
+                )
+
+            loop_state: dict[str, float] = {'last_beat': time.monotonic()}
+            stop_watchdog = threading.Event()
+            watchdog = threading.Thread(
+                target=_watch_event_loop,
+                args=(loop_state, stop_watchdog),
+                name='event-loop-watchdog',
+                daemon=True,
+            )
+            watchdog.start()
+
+            scheduler = asyncio.create_task(check_forever(engine, discord))
+            advance_scheduler = asyncio.create_task(advance_check_forever(engine, discord))
+            watcher = asyncio.create_task(watch_event_starts(engine, discord))
+            past_watcher = asyncio.create_task(watch_event_pasts(engine, discord))
+            heartbeat = asyncio.create_task(_heartbeat(loop_state))
+            try:
+                await asyncio.gather(
+                    scheduler, advance_scheduler, watcher, past_watcher, heartbeat
+                )
+            finally:
+                stop_watchdog.set()
+                for task in (
+                    scheduler, advance_scheduler, watcher, past_watcher, heartbeat
+                ):
+                    task.cancel()
+                await asyncio.gather(
+                    scheduler, advance_scheduler, watcher, past_watcher, heartbeat,
+                    return_exceptions=True,
+                )
+                watchdog.join(timeout=5)
+                await runner.cleanup()
+                if kulturticket is not None:
+                    await kulturticket.close()
+        finally:
+            await discord.close()
 
 
 async def check_once(
