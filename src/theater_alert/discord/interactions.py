@@ -307,7 +307,7 @@ async def _handle_command(
                 LOGGER.exception('Could not list cached events')
                 return _ephemeral('Die Veranstaltungsliste konnte nicht gelesen werden.')
         if subcommand == 'ping':
-            return _ephemeral(f'Pong. {len(database.cached_events())} Veranstaltungen im Cache.')
+            return _ephemeral('Pong.')
         if subcommand not in {'check', 'redraw'}:
             return _ephemeral('Unbekannter Befehl.')
         if engine is None:
