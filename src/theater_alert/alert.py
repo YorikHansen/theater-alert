@@ -123,9 +123,15 @@ class AlertEngine:
                         LOGGER.info('Event %s has available seats again', event.id)
                     
                     # Skip notifications for sold out events, but still update messages
-                    if seatmap.available and event.is_within_hours(checked_at, 3 * 24):
+                    kulturticket = self.database.event_kulturticket(event.id)
+                    if (
+                        seatmap.available
+                        and event.is_within_hours(checked_at, 3 * 24)
+                        and kulturticket is not False
+                    ):
                         # Only notify if event is within the 3-day window (cheaper tickets)
-                        # Events further out are tracked but notifications are suppressed
+                        # Events further out are tracked but notifications are suppressed.
+                        # Events explicitly marked as not supporting Kulturticket are skipped.
                         recipients = subscribed_users(self.database.all_rules(), event.production_id)
                         notified = {message.user_id for message in existing}
                         missing = [user_id for user_id in recipients if user_id not in notified]
@@ -171,7 +177,8 @@ class AlertEngine:
                         LOGGER.info('Event %s has available seats again (was sold out)', event.id)
                         
                         # Notify subscribers if event is within the 3-day window
-                        if event.is_within_hours(checked_at, 3 * 24):
+                        kulturticket = self.database.event_kulturticket(event.id)
+                        if event.is_within_hours(checked_at, 3 * 24) and kulturticket is not False:
                             recipients = subscribed_users(self.database.all_rules(), event.production_id)
                             notified = {message.user_id for message in existing}
                             missing = [user_id for user_id in recipients if user_id not in notified]
@@ -348,6 +355,8 @@ class AlertEngine:
                     seatmap = await self.browser.fetch_seatmap(event)
                     is_sold_out = not seatmap.available
                     self.database.save_event(event, seatmap, checked_at, is_past=is_past, is_sold_out=is_sold_out)
+
+                    await self._maybe_check_kulturticket(event, seatmap, is_past, checked_at)
                     
                     existing = self.database.get_messages(event.id)
                     
@@ -356,8 +365,9 @@ class AlertEngine:
                         updated += await self._update_messages(event, seatmap, existing, checked_at)
                     
                     # Send new notifications if there are available seats and no existing messages
-                    # Skip for past events
-                    if not is_past and seatmap.available and not existing:
+                    # Skip for past events and for events that explicitly do not support Kulturticket
+                    kulturticket = self.database.event_kulturticket(event.id)
+                    if not is_past and seatmap.available and not existing and kulturticket is not False:
                         recipients = subscribed_users(self.database.all_rules(), event.production_id)
                         sent += await self._notify_subscribers(event, seatmap, recipients, checked_at)
                     
@@ -483,6 +493,9 @@ class AlertEngine:
                 continue
             seatmap = self.database.event_seatmap(event.id)
             if not seatmap.available:
+                continue
+            # Do not notify for events explicitly marked as not supporting Kulturticket
+            if self.database.event_kulturticket(event.id) is False:
                 continue
             sent += await self._notify_subscribers(event, seatmap, [user_id], checked_at)
         return sent
