@@ -100,9 +100,17 @@ COMMANDS: list[dict[str, Any]] = [
 ]
 
 
+DISCORD_CONTENT_LIMIT = 2000
+
+
 def _ephemeral(content: str) -> web.Response:
+    # Discord rejects message content longer than 2000 characters; an invalid
+    # response can surface in the client as "didn't respond in time".
+    if len(content) > DISCORD_CONTENT_LIMIT:
+        suffix = '\n-# … (gekürzt)'
+        content = content[: DISCORD_CONTENT_LIMIT - len(suffix)] + suffix
     return web.json_response(
-        {'type': 4, 'data': {'content': content[:4000], 'flags': 64}}
+        {'type': 4, 'data': {'content': content, 'flags': 64}}
     )
 
 
