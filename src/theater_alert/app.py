@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import faulthandler
 import logging
+import signal
+import threading
+import time
 
 from aiohttp import web
 
@@ -22,14 +26,56 @@ from theater_alert.theater.login import KulturticketSession
 
 LOGGER = logging.getLogger(__name__)
 START_WATCH_INTERVAL_SECONDS = 30
+HEARTBEAT_INTERVAL_SECONDS = 30
+# How long the event loop may go without running before we consider the bot
+# stuck and dump stack traces. Legitimate blocking work (image rendering,
+# SQLite) takes seconds, not minutes, so this stays quiet under normal load.
+EVENT_LOOP_STALL_SECONDS = 180
+
+
+async def _heartbeat(state: dict[str, float]) -> None:
+    '''Update the last-beat timestamp as long as the event loop is responsive.'''
+    while True:
+        state['last_beat'] = time.monotonic()
+        await asyncio.sleep(HEARTBEAT_INTERVAL_SECONDS)
+
+
+def _watch_event_loop(
+    state: dict[str, float],
+    stop: threading.Event,
+    poll_interval: float = 10.0,
+) -> None:
+    '''Dump stack traces if the event loop stops responding.
+
+    Runs in its own thread so it can observe a blocked loop. Dumps once per
+    stall episode and stays quiet afterwards; the manual trigger
+    (``kill -USR1 <pid>``, registered in :func:`serve`) is available at any
+    time.
+    '''
+    dumped = False
+    while not stop.wait(poll_interval):
+        stalled_for = time.monotonic() - state['last_beat']
+        if stalled_for < EVENT_LOOP_STALL_SECONDS:
+            dumped = False
+            continue
+        if dumped:
+            continue
+        LOGGER.error(
+            'The event loop has not run for %.0f seconds; the bot is stuck. '
+            'Dumping stack traces of all threads.',
+            stalled_for,
+        )
+        faulthandler.dump_traceback()
+        dumped = True
 
 
 async def check_forever(engine: AlertEngine, discord: DiscordNotifier) -> None:
     '''Check immediately, then every CHECK_INTERVAL_HOURS hours.'''
     while True:
         try:
+            LOGGER.info('Availability check started')
             report = await engine.check()
-            
+
             # Mark events as past as soon as they end
             marked = await engine.mark_past_events()
             if marked > 0:
@@ -137,17 +183,40 @@ async def serve(headless: bool = True) -> None:
             DISCORD_INTERACTIONS_PORT,
             CHECK_INTERVAL_HOURS,
         )
+        if hasattr(signal, 'SIGUSR1'):
+            faulthandler.register(signal.SIGUSR1, all_threads=True)
+            LOGGER.info(
+                'Stack dumps of all threads can be triggered with: kill -USR1 <pid>'
+            )
+
+        loop_state: dict[str, float] = {'last_beat': time.monotonic()}
+        stop_watchdog = threading.Event()
+        watchdog = threading.Thread(
+            target=_watch_event_loop,
+            args=(loop_state, stop_watchdog),
+            name='event-loop-watchdog',
+            daemon=True,
+        )
+        watchdog.start()
 
         scheduler = asyncio.create_task(check_forever(engine, discord))
         advance_scheduler = asyncio.create_task(advance_check_forever(engine, discord))
         watcher = asyncio.create_task(watch_event_starts(engine, discord))
         past_watcher = asyncio.create_task(watch_event_pasts(engine, discord))
+        heartbeat = asyncio.create_task(_heartbeat(loop_state))
         try:
-            await asyncio.gather(scheduler, advance_scheduler, watcher, past_watcher)
+            await asyncio.gather(
+                scheduler, advance_scheduler, watcher, past_watcher, heartbeat
+            )
         finally:
-            for task in (scheduler, advance_scheduler, watcher, past_watcher):
+            stop_watchdog.set()
+            for task in (scheduler, advance_scheduler, watcher, past_watcher, heartbeat):
                 task.cancel()
-            await asyncio.gather(scheduler, advance_scheduler, watcher, past_watcher, return_exceptions=True)
+            await asyncio.gather(
+                scheduler, advance_scheduler, watcher, past_watcher, heartbeat,
+                return_exceptions=True,
+            )
+            watchdog.join(timeout=5)
             await runner.cleanup()
             if kulturticket is not None:
                 await kulturticket.close()

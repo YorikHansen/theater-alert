@@ -43,9 +43,9 @@ def _headless(ctx: typer.Context | None) -> bool:
     return not bool(ctx and ctx.obj)
 
 
-def _configure_logging() -> None:
+def _configure_logging(level: str = 'INFO') -> None:
     logging.basicConfig(
-        level=logging.INFO,
+        level=getattr(logging, level.upper(), logging.INFO),
         format='%(asctime)s %(levelname)s %(name)s: %(message)s',
     )
 
@@ -141,9 +141,14 @@ async def _check(headless: bool = True, force: bool = False) -> None:
 
 
 @app.command()
-def run(ctx: typer.Context) -> None:
+def run(
+    ctx: typer.Context,
+    log_level: str = typer.Option(
+        'info', '--log-level', help='Logging level: debug, info, warning, error.'
+    ),
+) -> None:
     '''Start the scheduler and Discord bot.'''
-    _configure_logging()
+    _configure_logging(log_level)
     typer.echo('Starting Theater Alert...')
     asyncio.run(serve(headless=_headless(ctx)))
 
@@ -178,9 +183,12 @@ def check(
     force: bool = typer.Option(
         False, '--force', help='Refetch and process everything, even if unchanged.'
     ),
+    log_level: str = typer.Option(
+        'info', '--log-level', help='Logging level: debug, info, warning, error.'
+    ),
 ) -> None:
     '''Trigger an immediate availability check.'''
-    _configure_logging()
+    _configure_logging(log_level)
     asyncio.run(_check(headless=_headless(ctx), force=force))
 
 

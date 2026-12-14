@@ -113,17 +113,34 @@ class DiscordClient:
             kwargs['data'] = form
 
         for attempt in range(4):
-            async with self.session.request(method, url, **kwargs) as response:
-                body = await response.text()
-                if response.status == 429 and attempt < 3:
-                    try:
-                        delay = float(json.loads(body).get('retry_after', 1))
-                    except (ValueError, AttributeError):
-                        delay = 1.0
-                    await asyncio.sleep(min(max(delay, 0.1), 10))
-                    continue
-                if response.status >= 400:
-                    raise DiscordError(response.status, body)
+            try:
+                async with self.session.request(method, url, **kwargs) as response:
+                    body = await response.text()
+            except aiohttp.ClientError as error:
+                LOGGER.error('Discord API request %s %s failed: %s', method, path, error)
+                raise
+            if response.status == 429 and attempt < 3:
+                try:
+                    delay = float(json.loads(body).get('retry_after', 1))
+                except (ValueError, AttributeError):
+                    delay = 1.0
+                LOGGER.warning(
+                    'Discord API rate limited (429) on %s %s; retrying in %.1f s',
+                    method,
+                    path,
+                    delay,
+                )
+                await asyncio.sleep(min(max(delay, 0.1), 10))
+                continue
+            if response.status >= 400:
+                LOGGER.error(
+                    'Discord API %s %s failed with HTTP %s: %s',
+                    method,
+                    path,
+                    response.status,
+                    body[:300],
+                )
+                raise DiscordError(response.status, body)
                 if not body:
                     return None
                 try:

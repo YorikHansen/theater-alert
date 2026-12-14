@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from typing import TYPE_CHECKING, Any
 
 from aiohttp import web
@@ -31,6 +32,10 @@ if TYPE_CHECKING:
 
 LOGGER = logging.getLogger(__name__)
 _BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
+
+# Discord discards an interaction that is not answered within 3 seconds.
+# Log a warning before we get there so slow handlers are visible in the logs.
+SLOW_INTERACTION_MS = 2500.0
 
 SUBSCRIPTION_OPTION = {
     'name': 'production',
@@ -101,8 +106,7 @@ def _ephemeral(content: str) -> web.Response:
     )
 
 
-def _format_cached_events(database: Database) -> str:
-    events = database.cached_events()
+def _format_event_lines(events: list[tuple[Any, ...]]) -> str:
     if not events:
         return 'Keine Veranstaltungen zwischengespeichert.'
     lines = [f'{len(events)} zwischengespeicherte Veranstaltungen:']
@@ -191,6 +195,55 @@ async def handle_interaction(request: web.Request) -> web.Response:
     except ValueError:
         return web.Response(status=400, text='Invalid JSON')
 
+    label = _describe_interaction(interaction)
+    started = time.monotonic()
+    try:
+        response = await _route_interaction(interaction, request, database, discord)
+    except Exception:
+        LOGGER.exception('Unhandled error while handling interaction %s', label)
+        response = web.Response(status=500, text='Internal server error')
+    elapsed_ms = (time.monotonic() - started) * 1000
+    if elapsed_ms >= SLOW_INTERACTION_MS:
+        LOGGER.warning(
+            'Interaction %s took %.0f ms (Discord expects a reply within 3000 ms)',
+            label,
+            elapsed_ms,
+        )
+    else:
+        # Pings and autocomplete requests arrive very often; keep them quiet.
+        level = logging.DEBUG if interaction.get('type') in {1, 4} else logging.INFO
+        LOGGER.log(level, 'Interaction %s handled in %.0f ms', label, elapsed_ms)
+    return response
+
+
+def _describe_interaction(interaction: dict[str, Any]) -> str:
+    '''A short, log-friendly description of an interaction.'''
+    interaction_type = interaction.get('type')
+    user_id = _user_id(interaction)
+    if interaction_type == 2:
+        data = interaction.get('data', {})
+        options = data.get('options') or []
+        sub = f" {options[0].get('name')}" if options else ''
+        return f"command /{data.get('name', '?')}{sub} by user {user_id}"
+    if interaction_type == 3:
+        custom_id = interaction.get('data', {}).get('custom_id', '?')
+        return f'button {custom_id} by user {user_id}'
+    if interaction_type == 4:
+        return f'autocomplete by user {user_id}'
+    if interaction_type == 1:
+        if 'event' in interaction:
+            event_type = interaction.get('event', {}).get('type', '?')
+            return f'webhook event {event_type}'
+        return 'ping'
+    return f'type {interaction_type}'
+
+
+async def _route_interaction(
+    interaction: dict[str, Any],
+    request: web.Request,
+    database: Database,
+    discord: DiscordClient,
+) -> web.Response:
     interaction_type = interaction.get('type')
     if interaction_type == 0:
         return web.Response(status=204)
@@ -227,7 +280,16 @@ async def _handle_command(
             return _ephemeral('Dieser Befehl ist nur für Administratoren verfügbar.')
         if subcommand == 'events':
             try:
-                return _ephemeral(_format_cached_events(database))
+                t0 = time.monotonic()
+                events = database.cached_events()
+                db_ms = (time.monotonic() - t0) * 1000
+                text = _format_event_lines(events)
+                LOGGER.info(
+                    '/sudo events: %s cached events, database read took %.0f ms',
+                    len(events),
+                    db_ms,
+                )
+                return _ephemeral(text)
             except Exception:
                 LOGGER.exception('Could not list cached events')
                 return _ephemeral('Die Veranstaltungsliste konnte nicht gelesen werden.')
