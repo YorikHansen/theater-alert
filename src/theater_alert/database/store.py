@@ -288,9 +288,16 @@ class Database:
         The last value is the Kulturticket support: True/False once the event
         has been checked, None if it has not been checked yet.
         '''
+        # Select only the columns that are needed: the seatmap column holds
+        # a base64 screenshot per event (hundreds of KB each) and would slow
+        # the /sudo events response past Discord's 3 second deadline.
         with self._cursor() as cursor:
             rows = cursor.execute(
-                'SELECT * FROM events ORDER BY event_date, event_time, event_id'
+                '''SELECT event_id, production_id, title, event_date, event_time,
+                          location, url, active, available, past, sold_out,
+                          last_checked, kulturticket, kulturticket_checked
+                   FROM events
+                   ORDER BY event_date, event_time, event_id'''
             ).fetchall()
         return [
             (
