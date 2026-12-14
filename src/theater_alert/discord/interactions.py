@@ -95,6 +95,11 @@ COMMANDS: list[dict[str, Any]] = [
                 'description': 'Zwischengespeicherte Veranstaltungen als Liste anzeigen',
                 'type': 1,
             },
+            {
+                'name': 'ping',
+                'description': 'Schneller Diagnose-Check',
+                'type': 1,
+            },
         ],
     },
 ]
@@ -301,6 +306,8 @@ async def _handle_command(
             except Exception:
                 LOGGER.exception('Could not list cached events')
                 return _ephemeral('Die Veranstaltungsliste konnte nicht gelesen werden.')
+        if subcommand == 'ping':
+            return _ephemeral(f'Pong. {len(database.cached_events())} Veranstaltungen im Cache.')
         if subcommand not in {'check', 'redraw'}:
             return _ephemeral('Unbekannter Befehl.')
         if engine is None:

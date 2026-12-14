@@ -216,11 +216,16 @@ async def serve(headless: bool = True) -> None:
                 DISCORD_INTERACTIONS_PORT,
                 CHECK_INTERVAL_HOURS,
             )
-            if hasattr(signal, 'SIGUSR1'):
-                faulthandler.register(signal.SIGUSR1, all_threads=True)
-                LOGGER.info(
-                    'Stack dumps of all threads can be triggered with: kill -USR1 <pid>'
-                )
+            sigusr1 = getattr(signal, 'SIGUSR1', None)
+            register = getattr(faulthandler, 'register', None)
+            if sigusr1 is not None and register is not None:
+                try:
+                    register(sigusr1, all_threads=True)
+                    LOGGER.info(
+                        'Stack dumps of all threads can be triggered with: kill -USR1 <pid>'
+                    )
+                except Exception:
+                    LOGGER.debug('Could not register SIGUSR1 stack dump handler', exc_info=True)
 
             loop_state: dict[str, float] = {'last_beat': time.monotonic()}
             stop_watchdog = threading.Event()
