@@ -1,0 +1,5 @@
+line-length = 88
+target-version = "py314"
+
+[format]
+quote-style = "preserve"

@@ -106,16 +106,22 @@ def _format_cached_events(database: Database) -> str:
     if not events:
         return 'Keine Veranstaltungen zwischengespeichert.'
     lines = [f'{len(events)} zwischengespeicherte Veranstaltungen:']
-    for event, active, available, past, sold_out, checked_at, kulturticket in events:
-        state = 'aktiv' if active else 'inaktiv'
-        seats = 'verfügbar' if available else 'ausverkauft'
-        kulturticket_label = '–' if kulturticket is None else ('ja' if kulturticket else 'nein')
-        lines.append(
-            f'- {event.id} | {event.date_label} {event.time} | {event.title} | '
-            f'{event.production_id} | {state}, {seats} | '
-            f'Kulturticket: {kulturticket_label} | '
-            f'Stand {checked_at.strftime("%d.%m.%Y %H:%M")}'
-        )
+    for row in events:
+        try:
+            event, active, available, past, _sold_out, checked_at, kulturticket = row
+            state = 'vergangen' if past else ('aktiv' if active else 'inaktiv')
+            seats = 'verfügbar' if available else 'ausverkauft'
+            kulturticket_label = '–' if kulturticket is None else ('ja' if kulturticket else 'nein')
+            stamp = checked_at.strftime('%d.%m.%Y %H:%M') if checked_at else 'unbekannt'
+            lines.append(
+                f'- {event.id} | {event.date_label} {event.time} | {event.title} | '
+                f'{event.production_id} | {state}, {seats} | '
+                f'Kulturticket: {kulturticket_label} | '
+                f'Stand {stamp}'
+            )
+        except Exception:
+            LOGGER.exception('Could not format a cached event row: %r', row)
+            lines.append('- (eine Zeile konnte nicht gelesen werden)')
     return '\n'.join(lines)
 
 

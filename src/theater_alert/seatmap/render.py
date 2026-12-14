@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
+import logging
 from datetime import datetime
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 from theater_alert.models import Event, Seatmap
+
+LOGGER = logging.getLogger(__name__)
 
 STAMPS = {
     'sold_out': ('[Ausgebucht!]', '#E74C3C'),
@@ -114,9 +118,12 @@ def _load_image(seatmap: Seatmap, event: Event | None = None) -> Image.Image:
         except (UnidentifiedImageError, OSError, ValueError):
             pass
     
-    # If no screenshot and event is provided, try to fetch from eventim
-    if event:
-        import asyncio
+    # If no screenshot and event is provided, try to fetch from eventim.
+    # The fetch is async and must not run on an active event loop (the
+    # server renders from inside the loop, where asyncio.run() would fail
+    # and only the blank fallback below applies). In a plain synchronous
+    # context (tests, scripts) the fetch still runs.
+    if event is not None and _no_running_loop():
         try:
             seatmap_bytes = asyncio.run(_fetch_eventim_seatmap(event))
             if seatmap_bytes:
@@ -124,10 +131,19 @@ def _load_image(seatmap: Seatmap, event: Event | None = None) -> Image.Image:
                 image.load()
                 return image.convert('RGB')
         except Exception:
-            pass
-    
+            LOGGER.exception('Could not fetch the eventim seatmap for event %s', event.id)
+
     # For sold out events without a screenshot, use a blank dark background
     return Image.new('RGB', BLANK_SIZE, '#151a20')
+
+
+def _no_running_loop() -> bool:
+    '''Whether no asyncio event loop is running in the current thread.'''
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return True
+    return False
 
 
 def _grayscale(image: Image.Image) -> Image.Image:

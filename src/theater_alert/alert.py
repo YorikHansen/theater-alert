@@ -473,6 +473,10 @@ class AlertEngine:
             # Skip past events
             if self.database.is_event_past(event.id):
                 continue
+            # Skip events outside the 3 day notification window (same gate as
+            # the periodic check) so new subscribers only get imminent events.
+            if not event.is_within_hours(checked_at, 3 * 24):
+                continue
             if not is_subscribed(rules, event.production_id):
                 continue
             if self.database.has_message(event.id, user_id):

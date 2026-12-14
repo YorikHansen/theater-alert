@@ -25,5 +25,8 @@ packages = ["src/theater_alert"]
 
 [dependency-groups]
 dev = [
+    "mypy>=2.4.1",
+    "pyright>=1.1.414",
     "pytest>=8.4",
+    "ruff>=0.17.6",
 ]
