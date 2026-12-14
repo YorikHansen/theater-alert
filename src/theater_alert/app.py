@@ -20,14 +20,14 @@ from theater_alert.config import (
 )
 from theater_alert.database.store import Database
 from theater_alert.discord.api import DiscordClient, DiscordNotifier, NullDiscordClient
+from theater_alert.discord.interactions import create_app
+from theater_alert.theater.client import TheaterBrowser
+from theater_alert.theater.login import KulturticketSession
 
 # How many times to retry starting the Discord client before giving up.
 # Backing off (instead of crash-looping) keeps us from hammering Discord,
 # which would only extend a rate limit.
 STARTUP_RETRY_ATTEMPTS = 10
-from theater_alert.discord.interactions import create_app
-from theater_alert.theater.client import TheaterBrowser
-from theater_alert.theater.login import KulturticketSession
 
 LOGGER = logging.getLogger(__name__)
 START_WATCH_INTERVAL_SECONDS = 30

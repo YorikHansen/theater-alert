@@ -153,11 +153,17 @@ class KulturticketSession:
         Returns True/False when the page could be read, or None when the
         session is missing or has expired.
         '''
-        if self._context is None or self._expired:
+        if self._context is None:
             return None
+        if self._expired:
+            # A previous check detected an expired session; try to recover once.
+            if not await self.refresh():
+                return None
         found = await self._check_event_once(event)
-        if found is None and not self._expired and await self.refresh():
-            found = await self._check_event_once(event)
+        if found is None and self._expired:
+            # The session expired during this check; refresh and retry once.
+            if await self.refresh():
+                found = await self._check_event_once(event)
         return found
 
     async def _check_event_once(self, event: Event) -> bool | None:
