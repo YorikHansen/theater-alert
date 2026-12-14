@@ -5,14 +5,18 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-
 RUN pip install uv
 
-COPY pyproject.toml ./
-COPY src ./src
+# Dependencies only — cached unless pyproject.toml/uv.lock change.
+COPY pyproject.toml uv.lock ./
+RUN uv sync --no-dev --no-install-project --frozen
 
-RUN uv sync --no-dev \
-    && uv run playwright install --with-deps chromium
+# Browser install — cached unless the Playwright (dependency) version changes.
+RUN uv run --no-sync playwright install --with-deps chromium
+
+# Source last — code changes don't bust the layers above.
+COPY src ./src
+RUN uv sync --no-dev --frozen
 
 EXPOSE 8080
 
