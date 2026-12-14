@@ -297,7 +297,7 @@ class Database:
                           location, url, active, available, past, sold_out,
                           last_checked, kulturticket, kulturticket_checked
                    FROM events
-                   ORDER BY event_date, event_time, event_id'''
+                   ORDER BY event_date DESC, event_time DESC, event_id DESC'''
             ).fetchall()
         return [
             (
