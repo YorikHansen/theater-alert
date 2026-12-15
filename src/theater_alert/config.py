@@ -62,8 +62,10 @@ def kulturticket_credentials() -> tuple[str, str] | None:
     Returns None when no credentials are configured, which disables the check
     entirely (the bot behaves exactly as before).
     '''
-    email = os.environ.get('THEATER_LOGIN_EMAIL', '').strip()
-    password = os.environ.get('THEATER_LOGIN_PASSWORD', '').strip()
-    if not email or not password:
-        return None
-    return email, password
+    # Kulturticket check disabled until further notice
+    return None
+    # email = os.environ.get('THEATER_LOGIN_EMAIL', '').strip()
+    # password = os.environ.get('THEATER_LOGIN_PASSWORD', '').strip()
+    # if not email or not password:
+    #     return None
+    # return email, password
